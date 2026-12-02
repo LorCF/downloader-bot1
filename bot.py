@@ -597,7 +597,6 @@ def main():
             bot.infinity_polling(timeout=20, long_polling_timeout=20)
         except Exception as e:
             print(f"Bağlantı hatası: {e}. 5 saniye içinde tekrar deneniyor...")
-            import time
             time.sleep(5)
 
 
