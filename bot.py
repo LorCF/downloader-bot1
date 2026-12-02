@@ -218,7 +218,7 @@ def download_media(
     url: str,
     mode: str,
     output_folder: str,
-    status_callback: Optional[Callable[[str], None]] = None,
+    status_callback: Optional[Callable[[str, bool], None]] = None,
 ) -> str:
     ffmpeg_exe = FFmpegHelper.get_ffmpeg_path()
     cookie_path = get_cookie_file_path()
@@ -237,18 +237,19 @@ def download_media(
                 pct = min(100.0, (downloaded / total) * 100.0)
                 speed_str = f" • {_format_mb(speed)}/s" if speed > 0 else ""
                 status_callback(
-                    f"⏳ <b>İndiriliyor: %{pct:.0f}</b> ({_format_mb(downloaded)} / {_format_mb(total)}{speed_str})"
+                    f"⏳ <b>İndiriliyor: %{pct:.0f}</b> ({_format_mb(downloaded)} / {_format_mb(total)}{speed_str})",
+                    False,
                 )
             elif downloaded > 0:
-                status_callback(f"⏳ <b>İndiriliyor...</b> ({_format_mb(downloaded)})")
+                status_callback(f"⏳ <b>İndiriliyor...</b> ({_format_mb(downloaded)})", False)
         elif status == "finished":
-            status_callback("⚙️ <b>İndirme tamamlandı, işleniyor...</b>")
+            status_callback("⚙️ <b>Parça indirildi, işleniyor...</b>", True)
 
     def postprocessor_hook(d: Dict[str, Any]):
         if not status_callback:
             return
         if d.get("status") == "started":
-            status_callback("⚙️ <b>Ses ve görüntü birleştiriliyor...</b>")
+            status_callback("⚙️ <b>Ses ve görüntü birleştiriliyor...</b>", True)
 
     ydl_opts: Dict[str, Any] = {
         "outtmpl": outtmpl,
@@ -326,7 +327,7 @@ def download_media(
             file_size_mb = os.path.getsize(filename) / (1024 * 1024)
             if vcodec and not vcodec.lower().startswith("avc") and file_size_mb <= 49.5:
                 if status_callback:
-                    status_callback("🎬 <b>iPhone/Android uyumu için dönüştürülüyor...</b>")
+                    status_callback("🎬 <b>iPhone/Android uyumu için dönüştürülüyor...</b>", True)
                 ios_fixed_file = os.path.join(output_folder, f"ios_fixed_{os.path.basename(filename)}")
                 cmd = [
                     ffmpeg_exe, "-y",
@@ -502,7 +503,7 @@ def main():
                 now = time.monotonic()
                 if new_text == last_edit_text[0]:
                     return
-                if not force and (now - last_edit_time[0]) < 3.0:
+                if not force and (now - last_edit_time[0]) < 1.2:
                     return
                 last_edit_time[0] = now
                 last_edit_text[0] = new_text
