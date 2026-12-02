@@ -2,12 +2,13 @@ import os
 import sys
 import re
 import json
+import time
 import shutil
 import tempfile
 import threading
 import subprocess
 from html import escape
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Callable
 
 import telebot
 from telebot import types
@@ -146,20 +147,12 @@ def extract_first_url(text: str) -> Optional[str]:
     return None
 
 
-def get_media_info(url: str) -> Dict[str, Any]:
-    ffmpeg_exe = FFmpegHelper.get_ffmpeg_path()
-    cookie_path = get_cookie_file_path()
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-        "retries": 5,
-        "fragment_retries": 5,
-        "extractor_retries": 3,
-        "file_access_retries": 3,
-        "sleep_interval_requests": 1,
-    }
+def _configure_ydl_common_opts(
+    ydl_opts: Dict[str, Any],
+    url: str,
+    ffmpeg_exe: Optional[str],
+    cookie_path: Optional[str],
+) -> None:
     if re.search(r"(?:^|\.)tiktok\.com(?:/|$)", url, re.I):
         ydl_opts["http_headers"] = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -177,10 +170,28 @@ def get_media_info(url: str) -> Dict[str, Any]:
         ydl_opts["http_headers"] = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         }
+
+    if shutil.which("node"):
+        ydl_opts["js_runtimes"] = {"node": {}}
     if ffmpeg_exe:
         ydl_opts["ffmpeg_location"] = ffmpeg_exe
     if cookie_path:
         ydl_opts["cookiefile"] = cookie_path
+
+
+def get_media_info(url: str) -> Dict[str, Any]:
+    ffmpeg_exe = FFmpegHelper.get_ffmpeg_path()
+    cookie_path = get_cookie_file_path()
+    ydl_opts: Dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "retries": 3,
+        "fragment_retries": 3,
+        "extractor_retries": 2,
+    }
+    _configure_ydl_common_opts(ydl_opts, url, ffmpeg_exe, cookie_path)
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         return ydl.extract_info(url, download=False)
@@ -197,47 +208,63 @@ def format_duration(seconds: Optional[float]) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
-def download_media(url: str, mode: str, output_folder: str) -> str:
+def _format_mb(bytes_val: Optional[float]) -> str:
+    if not bytes_val or bytes_val <= 0:
+        return "0 MB"
+    return f"{bytes_val / (1024 * 1024):.1f} MB"
+
+
+def download_media(
+    url: str,
+    mode: str,
+    output_folder: str,
+    status_callback: Optional[Callable[[str], None]] = None,
+) -> str:
     ffmpeg_exe = FFmpegHelper.get_ffmpeg_path()
     cookie_path = get_cookie_file_path()
     os.makedirs(output_folder, exist_ok=True)
     outtmpl = os.path.join(output_folder, "%(title).80B [%(id)s].%(ext)s")
 
-    ydl_opts = {
+    def progress_hook(d: Dict[str, Any]):
+        if not status_callback:
+            return
+        status = d.get("status")
+        if status == "downloading":
+            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            downloaded = d.get("downloaded_bytes") or 0
+            speed = d.get("speed") or 0
+            if total > 0:
+                pct = min(100.0, (downloaded / total) * 100.0)
+                speed_str = f" • {_format_mb(speed)}/s" if speed > 0 else ""
+                status_callback(
+                    f"⏳ <b>İndiriliyor: %{pct:.0f}</b> ({_format_mb(downloaded)} / {_format_mb(total)}{speed_str})"
+                )
+            elif downloaded > 0:
+                status_callback(f"⏳ <b>İndiriliyor...</b> ({_format_mb(downloaded)})")
+        elif status == "finished":
+            status_callback("⚙️ <b>İndirme tamamlandı, işleniyor...</b>")
+
+    def postprocessor_hook(d: Dict[str, Any]):
+        if not status_callback:
+            return
+        if d.get("status") == "started":
+            status_callback("⚙️ <b>Ses ve görüntü birleştiriliyor...</b>")
+
+    ydl_opts: Dict[str, Any] = {
         "outtmpl": outtmpl,
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "overwrites": True,
         "windowsfilenames": True,
-        "retries": 5,
-        "fragment_retries": 5,
-        "extractor_retries": 3,
-        "file_access_retries": 3,
-        "sleep_interval_requests": 1,
+        "retries": 3,
+        "fragment_retries": 3,
+        "extractor_retries": 2,
+        "file_access_retries": 2,
+        "progress_hooks": [progress_hook],
+        "postprocessor_hooks": [postprocessor_hook],
     }
-    if re.search(r"(?:^|\.)tiktok\.com(?:/|$)", url, re.I):
-        ydl_opts["http_headers"] = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Referer": "https://www.tiktok.com/",
-            "Origin": "https://www.tiktok.com",
-            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-        }
-        try:
-            import curl_cffi  # noqa: F401
-            from yt_dlp.networking.impersonate import ImpersonateTarget
-            ydl_opts["impersonate"] = ImpersonateTarget.from_str("chrome")
-        except ImportError:
-            pass
-    else:
-        ydl_opts["http_headers"] = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        }
-
-    if ffmpeg_exe:
-        ydl_opts["ffmpeg_location"] = ffmpeg_exe
-    if cookie_path:
-        ydl_opts["cookiefile"] = cookie_path
+    _configure_ydl_common_opts(ydl_opts, url, ffmpeg_exe, cookie_path)
 
     if mode == "audio":
         ydl_opts["format"] = "bestaudio/best"
@@ -245,19 +272,22 @@ def download_media(url: str, mode: str, output_folder: str) -> str:
             {
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": "mp3",
-                "preferredquality": "320",
+                "preferredquality": "192",
             }
         ]
     else:
         ydl_opts["format"] = (
+            "bestvideo[vcodec^=avc1][height<=1080][filesize<44M]+bestaudio[acodec^=mp4a][filesize<6M]/"
+            "bestvideo[vcodec^=avc1][height<=720][filesize<44M]+bestaudio[acodec^=mp4a]/"
+            "bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/"
             "bestvideo[vcodec^=avc1][height<=1080]+bestaudio[acodec^=mp4a]/"
-            "bestvideo[vcodec^=avc1][height<=1080]+bestaudio/"
-            "bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/"
-            "bestvideo[vcodec^=avc1]+bestaudio/"
+            "best[vcodec^=avc1][height<=720][filesize<48M]/"
             "best[vcodec^=avc1][height<=1080]/"
             "best[vcodec^=avc1]/"
-            "bestvideo[height<=1080]+bestaudio/"
-            "best[height<=1080]/best"
+            "bestvideo[height<=720][filesize<44M]+bestaudio/"
+            "bestvideo[height<=720]+bestaudio/"
+            "best[height<=720][filesize<48M]/"
+            "best[height<=720]/best"
         )
         ydl_opts["merge_output_format"] = "mp4"
         ydl_opts["postprocessor_args"] = {
@@ -285,25 +315,36 @@ def download_media(url: str, mode: str, output_folder: str) -> str:
 
         if mode == "video" and os.path.exists(filename) and ffmpeg_exe:
             vcodec = info.get("vcodec") or ""
+            height = info.get("height") or 0
             if info.get("requested_formats"):
                 for rf in info["requested_formats"]:
                     if rf.get("vcodec") and rf["vcodec"] != "none":
                         vcodec = rf["vcodec"]
+                        height = rf.get("height") or height
                         break
 
-            if vcodec and not vcodec.lower().startswith("avc"):
+            file_size_mb = os.path.getsize(filename) / (1024 * 1024)
+            if vcodec and not vcodec.lower().startswith("avc") and file_size_mb <= 49.5:
+                if status_callback:
+                    status_callback("🎬 <b>iPhone/Android uyumu için dönüştürülüyor...</b>")
                 ios_fixed_file = os.path.join(output_folder, f"ios_fixed_{os.path.basename(filename)}")
                 cmd = [
                     ffmpeg_exe, "-y",
                     "-i", filename,
+                ]
+                if height and height > 720:
+                    cmd.extend(["-vf", "scale=-2:720"])
+                cmd.extend([
                     "-c:v", "libx264",
-                    "-preset", "veryfast",
+                    "-preset", "ultrafast",
+                    "-crf", "26",
+                    "-threads", "2",
                     "-pix_fmt", "yuv420p",
                     "-c:a", "aac",
-                    "-b:a", "192k",
+                    "-b:a", "128k",
                     "-movflags", "+faststart",
-                    ios_fixed_file
-                ]
+                    ios_fixed_file,
+                ])
                 res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if res.returncode == 0 and os.path.exists(ios_fixed_file):
                     try:
@@ -454,12 +495,32 @@ def main():
 
         def download_worker():
             temp_task_dir = tempfile.mkdtemp(dir=TEMP_DOWNLOAD_DIR)
+            last_edit_time = [0.0]
+            last_edit_text = [""]
+
+            def update_status(new_text: str, force: bool = False):
+                now = time.monotonic()
+                if new_text == last_edit_text[0]:
+                    return
+                if not force and (now - last_edit_time[0]) < 3.0:
+                    return
+                last_edit_time[0] = now
+                last_edit_text[0] = new_text
+                try:
+                    bot.edit_message_text(
+                        chat_id=call.message.chat.id,
+                        message_id=call.message.message_id,
+                        text=new_text,
+                    )
+                except Exception:
+                    pass
+
             try:
                 bot.send_chat_action(
                     call.message.chat.id,
                     "upload_video" if mode == "video" else "upload_document"
                 )
-                file_path = download_media(url, mode, temp_task_dir)
+                file_path = download_media(url, mode, temp_task_dir, status_callback=update_status)
 
                 if not os.path.exists(file_path):
                     raise RuntimeError("İndirilen dosya bulunamadı.")
