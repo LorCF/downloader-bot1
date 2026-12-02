@@ -1,4 +1,11 @@
 @echo off
-title Gelismis Medya Indirici
+setlocal
+title Media Downloader
+
+cd /d "%~dp0"
 python app.py
-pause
+if errorlevel 1 (
+    echo.
+    echo Uygulama baslatilirken bir hata olustu.
+    pause
+)

@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import threading
 import subprocess
+from html import escape
 from typing import Optional, Dict, Any
 
 import telebot
@@ -74,7 +75,7 @@ def get_cookie_file_path() -> Optional[str]:
         os.path.join(os.getcwd(), "cookies.txt"),
     ]
     for cand in local_candidates:
-        if os.path.exists(cand):
+        if os.path.isfile(cand) and os.path.getsize(cand) > 0:
             return cand
 
     return None
@@ -153,10 +154,29 @@ def get_media_info(url: str) -> Dict[str, Any]:
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        },
+        "retries": 5,
+        "fragment_retries": 5,
+        "extractor_retries": 3,
+        "file_access_retries": 3,
+        "sleep_interval_requests": 1,
     }
+    if re.search(r"(?:^|\.)tiktok\.com(?:/|$)", url, re.I):
+        ydl_opts["http_headers"] = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Referer": "https://www.tiktok.com/",
+            "Origin": "https://www.tiktok.com",
+            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+        }
+        try:
+            import curl_cffi  # noqa: F401
+            from yt_dlp.networking.impersonate import ImpersonateTarget
+            ydl_opts["impersonate"] = ImpersonateTarget.from_str("chrome")
+        except ImportError:
+            pass
+    else:
+        ydl_opts["http_headers"] = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        }
     if ffmpeg_exe:
         ydl_opts["ffmpeg_location"] = ffmpeg_exe
     if cookie_path:
@@ -190,10 +210,29 @@ def download_media(url: str, mode: str, output_folder: str) -> str:
         "noplaylist": True,
         "overwrites": True,
         "windowsfilenames": True,
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        },
+        "retries": 5,
+        "fragment_retries": 5,
+        "extractor_retries": 3,
+        "file_access_retries": 3,
+        "sleep_interval_requests": 1,
     }
+    if re.search(r"(?:^|\.)tiktok\.com(?:/|$)", url, re.I):
+        ydl_opts["http_headers"] = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Referer": "https://www.tiktok.com/",
+            "Origin": "https://www.tiktok.com",
+            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
+        }
+        try:
+            import curl_cffi  # noqa: F401
+            from yt_dlp.networking.impersonate import ImpersonateTarget
+            ydl_opts["impersonate"] = ImpersonateTarget.from_str("chrome")
+        except ImportError:
+            pass
+    else:
+        ydl_opts["http_headers"] = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        }
 
     if ffmpeg_exe:
         ydl_opts["ffmpeg_location"] = ffmpeg_exe
@@ -333,6 +372,8 @@ def main():
                 uploader = info.get("uploader") or info.get("channel") or "Bilinmiyor"
 
                 clean_title = (title[:120] + "...") if len(title) > 120 else title
+                clean_title = escape(str(clean_title))
+                uploader = escape(str(uploader))
 
                 response_text = (
                     f"🎬 <b>{clean_title}</b>\n\n"

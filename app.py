@@ -12,6 +12,7 @@ import threading
 import time
 import subprocess
 import urllib.request
+import math
 from io import BytesIO
 from typing import Optional, Dict, Any, Callable, Tuple
 
@@ -37,21 +38,26 @@ class TimeParser:
         try:
             if len(parts) == 1:
                 val = float(parts[0])
-                if val < 0:
+                if not math.isfinite(val) or val < 0:
                     raise ValueError("Zaman değeri negatif olamaz.")
                 return val
             elif len(parts) == 2:
                 mins = float(parts[0])
                 secs = float(parts[1])
-                if mins < 0 or secs < 0:
+                if not math.isfinite(mins) or not math.isfinite(secs) or mins < 0 or secs < 0:
                     raise ValueError("Zaman değerleri negatif olamaz.")
+                if secs >= 60:
+                    raise ValueError("Saniye değeri 60'tan küçük olmalıdır.")
                 return mins * 60 + secs
             elif len(parts) == 3:
                 hrs = float(parts[0])
                 mins = float(parts[1])
                 secs = float(parts[2])
-                if hrs < 0 or mins < 0 or secs < 0:
+                if (not math.isfinite(hrs) or not math.isfinite(mins) or not math.isfinite(secs)
+                        or hrs < 0 or mins < 0 or secs < 0):
                     raise ValueError("Zaman değerleri negatif olamaz.")
+                if mins >= 60 or secs >= 60:
+                    raise ValueError("Dakika ve saniye değerleri 60'tan küçük olmalıdır.")
                 return hrs * 3600 + mins * 60 + secs
             else:
                 raise ValueError("Geçersiz zaman biçimi.")
@@ -60,9 +66,15 @@ class TimeParser:
 
     @staticmethod
     def format_duration(seconds: Optional[float], force_hours: bool = True) -> str:
-        if seconds is None or seconds < 0:
+        if seconds is None:
             return "00:00:00" if force_hours else "--:--"
-        total_secs = int(round(seconds))
+        try:
+            seconds_float = float(seconds)
+        except (TypeError, ValueError):
+            return "00:00:00" if force_hours else "--:--"
+        if not math.isfinite(seconds_float) or seconds_float < 0:
+            return "00:00:00" if force_hours else "--:--"
+        total_secs = int(round(seconds_float))
         hours, remainder = divmod(total_secs, 3600)
         minutes, secs = divmod(remainder, 60)
         if force_hours or hours > 0:
@@ -89,29 +101,54 @@ class TimeParser:
 
 
 class FFmpegHelper:
-    """FFmpeg yürütülebilir dosyasını tespit eden ve doğrulayan yardımcı sınıf."""
+    """FFmpeg yürütülebilir dosyasını tespit eden, yapılandıran ve yt-dlp ile entegre eden yardımcı sınıf."""
 
     _cached_path: Optional[str] = None
+    _is_configured: bool = False
 
     @classmethod
     def get_ffmpeg_path(cls) -> Optional[str]:
         if cls._cached_path and os.path.exists(cls._cached_path):
+            cls._ensure_environment(cls._cached_path)
             return cls._cached_path
 
         system_ffmpeg = shutil.which("ffmpeg")
         if system_ffmpeg:
             cls._cached_path = system_ffmpeg
+            cls._ensure_environment(system_ffmpeg)
             return system_ffmpeg
 
-        base_dir = os.path.dirname(os.path.abspath(__file__))
-        local_candidates = [
-            os.path.join(base_dir, "ffmpeg.exe"),
-            os.path.join(base_dir, "bin", "ffmpeg.exe"),
-            os.path.join(base_dir, "ffmpeg", "bin", "ffmpeg.exe")
-        ]
+        base_dirs = []
+        if getattr(sys, 'frozen', False):
+            base_dirs.append(getattr(sys, '_MEIPASS', ''))
+            base_dirs.append(os.path.dirname(sys.executable))
+        base_dirs.append(os.path.dirname(os.path.abspath(__file__)))
+        base_dirs.append(os.getcwd())
+
+        local_candidates = []
+        for bdir in base_dirs:
+            if not bdir:
+                continue
+            local_candidates.extend([
+                os.path.join(bdir, "ffmpeg.exe"),
+                os.path.join(bdir, "bin", "ffmpeg.exe"),
+                os.path.join(bdir, "ffmpeg", "bin", "ffmpeg.exe"),
+                os.path.join(bdir, "imageio_ffmpeg", "binaries", "ffmpeg.exe"),
+            ])
+            for sub in ["", "bin", "ffmpeg", os.path.join("ffmpeg", "bin"), os.path.join("imageio_ffmpeg", "binaries")]:
+                d = os.path.join(bdir, sub)
+                if os.path.isdir(d):
+                    try:
+                        for fname in os.listdir(d):
+                            if fname.lower().startswith("ffmpeg") and fname.lower().endswith(".exe"):
+                                local_candidates.append(os.path.join(d, fname))
+                    except Exception:
+                        pass
+
         for candidate in local_candidates:
-            if os.path.exists(candidate):
+            if os.path.exists(candidate) and os.path.isfile(candidate):
                 cls._cached_path = candidate
+                cls._ensure_environment(candidate)
                 return candidate
 
         if imageio_ffmpeg is not None:
@@ -119,11 +156,141 @@ class FFmpegHelper:
                 exe = imageio_ffmpeg.get_ffmpeg_exe()
                 if exe and os.path.exists(exe):
                     cls._cached_path = exe
+                    cls._ensure_environment(exe)
                     return exe
             except Exception:
                 pass
 
         return None
+
+    @classmethod
+    def _ensure_environment(cls, ffmpeg_exe: str):
+        """FFmpeg'i sistem PATH'ine, yt-dlp ortamına ve FFmpegFD'ye tam olarak tanıtır."""
+        if cls._is_configured:
+            return
+        cls._is_configured = True
+
+        try:
+            ffmpeg_dir = os.path.dirname(os.path.abspath(ffmpeg_exe))
+            std_ffmpeg = os.path.join(ffmpeg_dir, "ffmpeg.exe")
+            if not os.path.exists(std_ffmpeg):
+                try:
+                    shutil.copyfile(ffmpeg_exe, std_ffmpeg)
+                except Exception:
+                    pass
+
+            path_env = os.environ.get("PATH", "")
+            if ffmpeg_dir not in path_env.split(os.pathsep):
+                os.environ["PATH"] = ffmpeg_dir + os.pathsep + path_env
+
+            try:
+                from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+                FFmpegPostProcessor._ffmpeg_location.set(ffmpeg_exe)
+            except Exception:
+                pass
+
+            try:
+                import yt_dlp.downloader
+                import yt_dlp.downloader.external
+                yt_dlp.downloader.FFmpegFD.available = classmethod(lambda c, path=None: True)
+                if hasattr(yt_dlp.downloader.external, 'FFmpegFD'):
+                    yt_dlp.downloader.external.FFmpegFD.available = classmethod(lambda c, path=None: True)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    @classmethod
+    def find_cookie_file(cls) -> Optional[str]:
+        """Klasörde veya uygulama dizininde bulunan cookies.txt dosyasını tespit eder."""
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        candidates = [
+            os.path.join(base_dir, "cookies.txt"),
+            os.path.join(os.getcwd(), "cookies.txt"),
+            os.path.join(os.path.dirname(sys.executable), "cookies.txt"),
+        ]
+        if getattr(sys, 'frozen', False):
+            candidates.append(os.path.join(getattr(sys, '_MEIPASS', ''), "cookies.txt"))
+
+        for c in candidates:
+            if os.path.exists(c) and os.path.isfile(c) and os.path.getsize(c) > 0:
+                return c
+        return None
+
+    @classmethod
+    def trim_file_locally(
+        cls,
+        filepath: str,
+        start_sec: Optional[float],
+        end_sec: Optional[float]
+    ) -> Optional[str]:
+        """İndirilen yerel medya dosyasını FFmpeg ile hassas bir şekilde kırpar."""
+        ffmpeg_exe = cls.get_ffmpeg_path()
+        if not ffmpeg_exe or not os.path.exists(filepath):
+            return filepath
+
+        dirname, filename = os.path.split(filepath)
+        name, ext = os.path.splitext(filename)
+        temp_out = os.path.join(dirname, f"{name}_trimmed_temp{ext}")
+
+        creationflags = 0
+        if sys.platform == "win32":
+            creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+
+        # 1. Hızlı Stream Copy denemesi
+        cmd = [ffmpeg_exe, "-y"]
+        if start_sec is not None and start_sec > 0:
+            cmd.extend(["-ss", str(start_sec)])
+        cmd.extend(["-i", filepath])
+        if end_sec is not None:
+            dur = max(0.1, end_sec - (start_sec or 0.0))
+            cmd.extend(["-t", str(dur)])
+
+        if ext.lower() in [".mp4", ".m4v", ".mov"]:
+            cmd.extend(["-c", "copy", "-movflags", "+faststart", temp_out])
+        else:
+            cmd.extend(["-c", "copy", temp_out])
+
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags)
+        success = (res.returncode == 0 and os.path.exists(temp_out) and os.path.getsize(temp_out) > 5000)
+
+        # 2. Eğer stream copy başarısız olduysa veya geçersizse yeniden kodlayarak tam hassas kesim yap
+        if not success:
+            if os.path.exists(temp_out):
+                try:
+                    os.remove(temp_out)
+                except Exception:
+                    pass
+
+            cmd_rec = [ffmpeg_exe, "-y"]
+            if start_sec is not None and start_sec > 0:
+                cmd_rec.extend(["-ss", str(start_sec)])
+            cmd_rec.extend(["-i", filepath])
+            if end_sec is not None:
+                dur = max(0.1, end_sec - (start_sec or 0.0))
+                cmd_rec.extend(["-t", str(dur)])
+
+            if ext.lower() in [".mp4", ".m4v", ".mov"]:
+                cmd_rec.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", temp_out])
+            elif ext.lower() == ".mp3":
+                cmd_rec.extend(["-c:a", "libmp3lame", "-b:a", "320k", temp_out])
+            elif ext.lower() == ".wav":
+                cmd_rec.extend(["-c:a", "pcm_s16le", temp_out])
+            else:
+                cmd_rec.append(temp_out)
+
+            res_rec = subprocess.run(cmd_rec, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags)
+            success = (res_rec.returncode == 0 and os.path.exists(temp_out) and os.path.getsize(temp_out) > 5000)
+
+        if success:
+            try:
+                os.remove(filepath)
+                os.rename(temp_out, filepath)
+                return filepath
+            except Exception:
+                return temp_out
+
+        return filepath
 
 
 class YtDlpCustomLogger:
@@ -433,6 +600,30 @@ class DownloaderEngine:
     def cancel(self):
         self.is_cancelled = True
 
+    @staticmethod
+    def configure_platform_options(url: str, ydl_opts: Dict[str, Any]) -> Dict[str, Any]:
+        ydl_opts.setdefault('retries', 5)
+        ydl_opts.setdefault('fragment_retries', 5)
+        ydl_opts.setdefault('extractor_retries', 3)
+        ydl_opts.setdefault('file_access_retries', 3)
+        ydl_opts.setdefault('sleep_interval_requests', 1)
+
+        if re.search(r'(?:^|\.)tiktok\.com(?:/|$)', url, re.I):
+            ydl_opts['http_headers'] = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                'Referer': 'https://www.tiktok.com/',
+                'Origin': 'https://www.tiktok.com',
+                'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
+            }
+            try:
+                import curl_cffi  # noqa: F401
+                from yt_dlp.networking.impersonate import ImpersonateTarget
+                ydl_opts['impersonate'] = ImpersonateTarget.from_str('chrome')
+            except ImportError:
+                pass
+
+        return ydl_opts
+
     def fetch_info(self, url: str) -> Dict[str, Any]:
         """Video veya ses linkinden önizleme bilgilerini çeker."""
         ffmpeg_exe = FFmpegHelper.get_ffmpeg_path()
@@ -442,8 +633,18 @@ class DownloaderEngine:
             'extract_flat': False,
             'skip_download': True,
         }
+        ydl_opts = self.configure_platform_options(url, ydl_opts)
+        cookie_file = FFmpegHelper.find_cookie_file()
+        if cookie_file:
+            ydl_opts['cookiefile'] = cookie_file
+
         if ffmpeg_exe:
             ydl_opts['ffmpeg_location'] = ffmpeg_exe
+            try:
+                from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+                FFmpegPostProcessor._ffmpeg_location.set(ffmpeg_exe)
+            except Exception:
+                pass
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -542,14 +743,27 @@ class DownloaderEngine:
             'overwrites': True,
             'no_color': True,
         }
+        ydl_opts = self.configure_platform_options(url, ydl_opts)
+
+        cookie_file = FFmpegHelper.find_cookie_file()
+        if cookie_file:
+            ydl_opts['cookiefile'] = cookie_file
+
+        ydl_opts['downloader_args'] = {
+            'ffmpeg_i': ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5']
+        }
 
         if ffmpeg_exe:
             ydl_opts['ffmpeg_location'] = ffmpeg_exe
+            try:
+                from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+                FFmpegPostProcessor._ffmpeg_location.set(ffmpeg_exe)
+            except Exception:
+                pass
 
         if trim_enabled and (start_time_sec is not None or end_time_sec is not None):
-            ranges = [(start_time_sec or 0.0, end_time_sec or float('inf'))]
-            ydl_opts['download_ranges'] = yt_dlp.utils.download_range_func(None, ranges)
-            ydl_opts['force_keyframes_at_cuts'] = True
+            if not ffmpeg_exe:
+                raise RuntimeError("Video kırpma işlemi için FFmpeg gereklidir, ancak FFmpeg tespit edilemedi.")
 
         format_spec = self.QUALITY_FORMAT_MAP.get(quality, "bestvideo+bestaudio/best")
 
@@ -588,35 +802,38 @@ class DownloaderEngine:
             ydl_opts['format'] = format_spec
             ydl_opts['merge_output_format'] = 'mp4'
 
+        def _resolve_target(ydl_instance, info_dict):
+            target = None
+            if self.last_downloaded_file and os.path.exists(self.last_downloaded_file):
+                target = self.last_downloaded_file
+            elif info_dict:
+                candidate = ydl_instance.prepare_filename(info_dict)
+                for ext in [".mp3", ".wav", ".mkv", ".webm", ".mp4"]:
+                    if format_type.startswith(ext[1:].upper()):
+                        base_name, _ = os.path.splitext(candidate)
+                        candidate = base_name + ext
+                        break
+                if os.path.exists(candidate):
+                    target = candidate
+            return target
+
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             status_callback("İndirme başlatılıyor...", "downloading")
             info = ydl.extract_info(url, download=True)
-            
-            target_path = None
-            if self.last_downloaded_file and os.path.exists(self.last_downloaded_file):
-                target_path = self.last_downloaded_file
-            elif info:
-                candidate = ydl.prepare_filename(info)
-                if format_type.startswith("MP3"):
-                    base_name, _ = os.path.splitext(candidate)
-                    candidate = base_name + ".mp3"
-                elif format_type.startswith("WAV"):
-                    base_name, _ = os.path.splitext(candidate)
-                    candidate = base_name + ".wav"
-                elif format_type.startswith("MKV"):
-                    base_name, _ = os.path.splitext(candidate)
-                    candidate = base_name + ".mkv"
-                elif format_type.startswith("WEBM"):
-                    base_name, _ = os.path.splitext(candidate)
-                    candidate = base_name + ".webm"
-                elif format_type.startswith("MP4"):
-                    base_name, _ = os.path.splitext(candidate)
-                    candidate = base_name + ".mp4"
-                if os.path.exists(candidate):
-                    target_path = candidate
+            target_path = _resolve_target(ydl, info)
 
-            self.last_downloaded_file = target_path
-            return target_path
+        # Eğer kırpma aktifse, indirilen tam ve sağlam dosyayı yerel olarak kusursuz kırp
+        if trim_enabled and (start_time_sec is not None or end_time_sec is not None):
+            if target_path and os.path.exists(target_path):
+                status_callback("Medya aralığı kırpılıyor...", "processing")
+                if log_callback:
+                    log_callback(f"[Bilgi] İndirilen medya kırpılıyor ({start_time_sec or 0:.1f}s - {end_time_sec or 0:.1f}s)...")
+                trimmed = FFmpegHelper.trim_file_locally(target_path, start_time_sec, end_time_sec)
+                if trimmed:
+                    target_path = trimmed
+
+        self.last_downloaded_file = target_path
+        return target_path
 
 
 class ModernDownloaderApp(ctk.CTk):

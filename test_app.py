@@ -23,6 +23,12 @@ class TestDownloaderComponents(unittest.TestCase):
         with self.assertRaises(ValueError):
             TimeParser.parse_time("-10")
 
+        with self.assertRaises(ValueError):
+            TimeParser.parse_time("1:60")
+
+        with self.assertRaises(ValueError):
+            TimeParser.parse_time("1:60:00")
+
     def test_time_formatting(self):
         self.assertEqual(TimeParser.format_duration(80, force_hours=True), "00:01:20")
         self.assertEqual(TimeParser.format_duration(80, force_hours=False), "01:20")
@@ -41,6 +47,8 @@ class TestDownloaderComponents(unittest.TestCase):
         path = FFmpegHelper.get_ffmpeg_path()
         self.assertIsNotNone(path)
         self.assertTrue(os.path.exists(path))
+        import yt_dlp.downloader
+        self.assertTrue(yt_dlp.downloader.FFmpegFD.available())
 
     def test_range_slider_logic(self):
         root = ctk.CTk()
